@@ -41,6 +41,12 @@
   connection cannot notice, and every later message on it is read wrongly.
   Use `Length` when the count is not certain.
 
+### Fixed
+
+- `tests/wipe_growth.rs` checks only memory freed on its own thread. It
+  counted blocks another test's thread reused and freed, and failed now
+  and then when the tests ran in parallel; the library was not at fault.
+
 ---
 
 ## [0.10.0] - 2026-11-12

@@ -5,14 +5,20 @@
 //! freed; `realloc` is left at its default (allocate, copy, free), so a
 //! block a reallocation moves is freed through `dealloc` and inspected too.
 //!
-//! The tests share the allocator, so they run one at a time (a lock) and
-//! each counts only its own marker. The allocator itself takes no lock: the
-//! marker is published through atomics, so no freed block goes unchecked.
+//! The tests share the allocator, so they run one at a time (a lock), each
+//! counts only its own marker, and only blocks freed on the thread that
+//! armed it: another test's thread may take memory a connection freed
+//! before the probe was armed (its bytes still there), write over part of
+//! it, and free it while the probe runs, which is not a leak of the
+//! connection under test. The allocator itself takes no lock: the marker is
+//! published through atomics, so no freed block on the armed thread goes
+//! unchecked.
 
 #![allow(unsafe_code)]
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     sync::{
         Mutex,
         atomic::{AtomicPtr, AtomicUsize, Ordering},
@@ -30,6 +36,11 @@ static MARKER_LEN: AtomicUsize = AtomicUsize::new(0);
 static LEAKED: AtomicUsize = AtomicUsize::new(0);
 static SERIAL: Mutex<()> = Mutex::new(());
 
+thread_local! {
+    /// Whether this thread armed the probe.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
 struct Inspecting;
 
 // SAFETY: every call forwards to `System` with the same arguments; the
@@ -42,7 +53,8 @@ unsafe impl GlobalAlloc for Inspecting {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let len = MARKER_LEN.load(Ordering::Acquire);
-        if len > 0 && layout.size() >= len {
+        let armed = ARMED.try_with(Cell::get).unwrap_or(false);
+        if armed && len > 0 && layout.size() >= len {
             // SAFETY: the marker is a `'static` slice of `len` bytes, published
             // before its length; the block is live until `System.dealloc`.
             let marker =
@@ -67,7 +79,9 @@ fn leaked_blocks(marker: &'static [u8], exchange: impl FnOnce()) -> usize {
     LEAKED.store(0, Ordering::Relaxed);
     MARKER_PTR.store(marker.as_ptr().cast_mut(), Ordering::Release);
     MARKER_LEN.store(marker.len(), Ordering::Release);
+    ARMED.with(|a| a.set(true));
     exchange();
+    ARMED.with(|a| a.set(false));
     MARKER_LEN.store(0, Ordering::Release);
     LEAKED.load(Ordering::Relaxed)
 }

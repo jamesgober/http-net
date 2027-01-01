@@ -39,6 +39,6 @@ jobs:
           fi
           cargo tree -p parse-net --depth 0
       - name: Equality tests
-        run: cargo test --lib --all-features -- scan:: date::
+        run: cargo test --lib --all-features -- 'scan::' 'date::'
       - name: Every test
         run: cargo test --all-features
