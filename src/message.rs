@@ -107,6 +107,57 @@ pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, Htt
     Ok(name.eq_ignore_ascii_case("date"))
 }
 
+/// Checks a request line with the rules of [`Request::new`]: a token
+/// method and a target in a form the method allows.
+pub(crate) fn check_request_line(
+    method: &str,
+    method_kind: Method,
+    target: &str,
+) -> Result<(), HttpError> {
+    if !is_token(method.as_bytes()) {
+        return Err(HttpError::InvalidMethod);
+    }
+    check_target(method_kind, target.as_bytes())
+}
+
+/// Checks one outgoing request field with the rules of
+/// [`Request::header`]; `has_host` says whether a `host` field came
+/// before it. Returns whether it is the `host` field.
+pub(crate) fn check_request_field(
+    name: &str,
+    value: &[u8],
+    has_host: bool,
+) -> Result<bool, HttpError> {
+    let is_host = name.eq_ignore_ascii_case("host");
+    if is_host && (has_host || !crate::scan::is_host_value(value)) {
+        return Err(HttpError::InvalidHost);
+    }
+    check_field(name, value, REQUEST_RESERVED)?;
+    Ok(is_host)
+}
+
+/// Checks the protocol of a request's upgrade offer with the rules of
+/// [`Request::upgrade`].
+pub(crate) fn check_request_upgrade(protocol: &str) -> Result<(), HttpError> {
+    if is_h2c(protocol.as_bytes()) {
+        Err(HttpError::UpgradeNotOffered)
+    } else if is_protocol(protocol.as_bytes()) {
+        Ok(())
+    } else {
+        Err(HttpError::InvalidHeaderValue)
+    }
+}
+
+/// The lines a request's upgrade offer adds to its fields.
+pub(crate) fn write_upgrade_offer<O: Output + ?Sized>(out: &mut O, protocol: &str) {
+    out.put(b"connection: upgrade\r\nupgrade: ");
+    out.put(protocol.as_bytes());
+    out.put(b"\r\n");
+}
+
+/// The line [`Request::expect_continue`] adds to its fields.
+pub(crate) const EXPECT_CONTINUE: &[u8] = b"expect: 100-continue\r\n";
+
 /// Validates outgoing trailer fields without writing them. Also used for a
 /// body whose trailers are dropped (HTTP/1.0 close-delimited, `HEAD`), so a
 /// call fails the same way whatever framing the peer forced.
@@ -583,12 +634,7 @@ impl Request {
     #[must_use]
     pub fn new(method: &str, target: &str) -> Self {
         let method_kind = Method::from_bytes(method.as_bytes());
-        let mut error = None;
-        if !is_token(method.as_bytes()) {
-            error = Some(HttpError::InvalidMethod);
-        } else if let Err(e) = check_target(method_kind, target.as_bytes()) {
-            error = Some(e);
-        }
+        let error = check_request_line(method, method_kind, target).err();
         Self {
             method: match method_kind.as_str() {
                 Some(s) => Cow::Borrowed(s),
@@ -785,13 +831,12 @@ impl Request {
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         if self.error.is_none() {
             let value = value.as_ref();
-            let is_host = name.eq_ignore_ascii_case("host");
-            if is_host && (self.has_host || !crate::scan::is_host_value(value)) {
-                self.error = Some(HttpError::InvalidHost);
-            } else if let Err(e) = push_field(&mut self.fields, name, value, REQUEST_RESERVED) {
-                self.error = Some(e);
-            } else {
-                self.has_host |= is_host;
+            match check_request_field(name, value, self.has_host) {
+                Ok(is_host) => {
+                    write_field(&mut self.fields, name, value);
+                    self.has_host |= is_host;
+                }
+                Err(e) => self.error = Some(e),
             }
         }
         self
@@ -884,7 +929,7 @@ impl Request {
     pub fn expect_continue(mut self) -> Self {
         if self.error.is_none() && !self.expect_continue {
             self.expect_continue = true;
-            self.fields.extend_from_slice(b"expect: 100-continue\r\n");
+            self.fields.extend_from_slice(EXPECT_CONTINUE);
         }
         self
     }
@@ -916,16 +961,12 @@ impl Request {
     #[must_use]
     pub fn upgrade(mut self, protocol: &str) -> Self {
         if self.error.is_none() {
-            if is_h2c(protocol.as_bytes()) {
-                self.error = Some(HttpError::UpgradeNotOffered);
-            } else if is_protocol(protocol.as_bytes()) {
-                self.upgrade = true;
-                self.fields
-                    .extend_from_slice(b"connection: upgrade\r\nupgrade: ");
-                self.fields.extend_from_slice(protocol.as_bytes());
-                self.fields.extend_from_slice(b"\r\n");
-            } else {
-                self.error = Some(HttpError::InvalidHeaderValue);
+            match check_request_upgrade(protocol) {
+                Ok(()) => {
+                    self.upgrade = true;
+                    write_upgrade_offer(&mut self.fields, protocol);
+                }
+                Err(e) => self.error = Some(e),
             }
         }
         self

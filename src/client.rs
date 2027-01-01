@@ -11,10 +11,15 @@ use crate::{
         drop_forbidden_trailers, interpret_response, switches_to_offered,
     },
     limits::{Limits, MAX_PIPELINE_DEPTH},
-    message::{OutBody, Request, check_trailers, push_last_chunk_with_trailers},
+    message::{
+        EXPECT_CONTINUE, OutBody, Request, check_request_field, check_request_line,
+        check_request_upgrade, check_trailers, push_last_chunk_with_trailers, write_field,
+        write_upgrade_offer,
+    },
     method::Method,
     scan::find_byte,
     server::Progress,
+    write::{BodyPlan, OutgoingBody, Output, RequestHeadRef},
 };
 
 /// The error for sending a body the server declined (a final status in
@@ -361,38 +366,218 @@ struct Queued {
     close: bool,
 }
 
-/// Writes the request line, fields, framing, and (for a full body) the body;
-/// returns how the rest of the body, if any, is to be written.
-fn write_request(request: &Request, out: &mut Vec<u8>) -> Result<ReqWrite, HttpError> {
-    let method = request.method_kind;
-    let expects_body = matches!(method, Method::Post | Method::Put | Method::Patch);
-    let (mut encoder, declared) = match &request.body {
-        OutBody::Full(b) if b.is_empty() && !expects_body => (Encoder::Discard, None),
-        OutBody::Full(b) => (
-            Encoder::Length {
-                remaining: b.len() as u64,
-            },
-            Some(b.len() as u64),
-        ),
-        OutBody::Length(n) => (Encoder::Length { remaining: *n }, Some(*n)),
-        OutBody::Chunked => (Encoder::Chunked, None),
-    };
-    out.extend_from_slice(request.method().as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(request.target().as_bytes());
-    out.extend_from_slice(b" HTTP/1.1\r\n");
-    out.extend_from_slice(request.fields());
-    push_framing(out, encoder, declared);
-    if request.close {
-        out.extend_from_slice(b"connection: close\r\n");
+/// A request to send: a [`Request`], whose builder already checked and
+/// serialized its line and fields, or a [`RequestHeadRef`], whose borrowed
+/// parts are checked here. `start_request` is generic over it, so each
+/// source gets its own compiled path with no runtime dispatch.
+trait RequestSource {
+    fn method(&self) -> &str;
+    fn method_kind(&self) -> Method;
+    fn target(&self) -> &str;
+    /// The body; a full body of zero bytes is `Empty`.
+    fn body(&self) -> OutgoingBody;
+    fn close(&self) -> bool;
+    fn expect_continue(&self) -> bool;
+    fn upgrade(&self) -> bool;
+    /// Validates what the builder did not, in the builder's order; returns
+    /// whether a `host` field is set.
+    fn check(&self) -> Result<bool, HttpError>;
+    /// The fields, then the expectation and upgrade lines.
+    fn write_fields<O: Output + ?Sized>(&self, out: &mut O);
+    /// The full body's bytes, if the source holds them.
+    fn write_full_body<O: Output + ?Sized>(&self, encoder: &mut Encoder, out: &mut O);
+    /// Appends the offered upgrade protocols, comma separated.
+    fn upgrade_offers(&self, into: &mut Vec<u8>);
+}
+
+impl RequestSource for Request {
+    #[inline]
+    fn method(&self) -> &str {
+        Request::method(self)
     }
-    out.extend_from_slice(b"\r\n");
-    match &request.body {
-        OutBody::Full(b) => {
-            encoder.write(b, out)?;
-            Ok(ReqWrite::Sent)
+
+    #[inline]
+    fn method_kind(&self) -> Method {
+        self.method_kind
+    }
+
+    #[inline]
+    fn target(&self) -> &str {
+        Request::target(self)
+    }
+
+    #[inline]
+    fn body(&self) -> OutgoingBody {
+        match &self.body {
+            OutBody::Full(b) if b.is_empty() => OutgoingBody::Empty,
+            OutBody::Full(b) => OutgoingBody::Full(b.len() as u64),
+            OutBody::Length(n) => OutgoingBody::Length(*n),
+            OutBody::Chunked => OutgoingBody::Chunked,
         }
-        _ => Ok(ReqWrite::Streaming(encoder)),
+    }
+
+    #[inline]
+    fn close(&self) -> bool {
+        self.close
+    }
+
+    #[inline]
+    fn expect_continue(&self) -> bool {
+        self.expect_continue
+    }
+
+    #[inline]
+    fn upgrade(&self) -> bool {
+        self.upgrade
+    }
+
+    #[inline]
+    fn check(&self) -> Result<bool, HttpError> {
+        match self.error() {
+            Some(e) => Err(e),
+            None => Ok(self.has_host),
+        }
+    }
+
+    #[inline]
+    fn write_fields<O: Output + ?Sized>(&self, out: &mut O) {
+        out.put(self.fields());
+    }
+
+    #[inline]
+    fn write_full_body<O: Output + ?Sized>(&self, encoder: &mut Encoder, out: &mut O) {
+        if let OutBody::Full(b) = &self.body {
+            // The encoder was sized from this body, so it takes all of it.
+            let _ = encoder.write(b, out);
+        }
+    }
+
+    fn upgrade_offers(&self, into: &mut Vec<u8>) {
+        for offer in Request::upgrade_offers(self) {
+            if !into.is_empty() {
+                into.push(b',');
+            }
+            into.extend_from_slice(offer);
+        }
+    }
+}
+
+impl RequestSource for RequestHeadRef<'_> {
+    #[inline]
+    fn method(&self) -> &str {
+        self.method
+    }
+
+    #[inline]
+    fn method_kind(&self) -> Method {
+        Method::from_bytes(self.method.as_bytes())
+    }
+
+    #[inline]
+    fn target(&self) -> &str {
+        self.target
+    }
+
+    #[inline]
+    fn body(&self) -> OutgoingBody {
+        match self.body {
+            OutgoingBody::Full(0) => OutgoingBody::Empty,
+            body => body,
+        }
+    }
+
+    #[inline]
+    fn close(&self) -> bool {
+        self.close
+    }
+
+    #[inline]
+    fn expect_continue(&self) -> bool {
+        self.expect_continue
+    }
+
+    #[inline]
+    fn upgrade(&self) -> bool {
+        self.upgrade.is_some()
+    }
+
+    fn check(&self) -> Result<bool, HttpError> {
+        // The order of the builder: the line, each field in turn, then the
+        // upgrade (the expectation cannot fail).
+        check_request_line(self.method, self.method_kind(), self.target)?;
+        let mut has_host = false;
+        for &(name, value) in self.fields {
+            has_host |= check_request_field(name, value, has_host)?;
+        }
+        if let Some(protocol) = self.upgrade {
+            check_request_upgrade(protocol)?;
+        }
+        Ok(has_host)
+    }
+
+    fn write_fields<O: Output + ?Sized>(&self, out: &mut O) {
+        for &(name, value) in self.fields {
+            write_field(out, name, value);
+        }
+        if self.expect_continue {
+            out.put(EXPECT_CONTINUE);
+        }
+        if let Some(protocol) = self.upgrade {
+            write_upgrade_offer(out, protocol);
+        }
+    }
+
+    #[inline]
+    fn write_full_body<O: Output + ?Sized>(&self, _: &mut Encoder, _: &mut O) {
+        // The caller writes the bytes after the head.
+    }
+
+    fn upgrade_offers(&self, into: &mut Vec<u8>) {
+        if let Some(protocol) = self.upgrade {
+            into.extend_from_slice(protocol.as_bytes());
+        }
+    }
+}
+
+/// Writes the request line, fields, framing, and (for a full body the
+/// source holds) the body; returns how the rest of the body, if any, is to
+/// be written, and what the caller does next.
+fn write_request<S: RequestSource + ?Sized, O: Output + ?Sized>(
+    source: &S,
+    out: &mut O,
+) -> (ReqWrite, BodyPlan) {
+    let expects_body = matches!(
+        source.method_kind(),
+        Method::Post | Method::Put | Method::Patch
+    );
+    let body = source.body();
+    let (mut encoder, declared) = match body {
+        OutgoingBody::Empty if !expects_body => (Encoder::Discard, None),
+        OutgoingBody::Empty => (Encoder::Length { remaining: 0 }, Some(0)),
+        OutgoingBody::Full(n) | OutgoingBody::Length(n) => {
+            (Encoder::Length { remaining: n }, Some(n))
+        }
+        OutgoingBody::Chunked => (Encoder::Chunked, None),
+    };
+    out.put(source.method().as_bytes());
+    out.put(b" ");
+    out.put(source.target().as_bytes());
+    out.put(b" HTTP/1.1\r\n");
+    source.write_fields(out);
+    push_framing(out, encoder, declared);
+    if source.close() {
+        out.put(b"connection: close\r\n");
+    }
+    out.put(b"\r\n");
+    match body {
+        OutgoingBody::Empty => (ReqWrite::Sent, BodyPlan::None),
+        OutgoingBody::Full(_) => {
+            source.write_full_body(&mut encoder, out);
+            (ReqWrite::Sent, BodyPlan::Raw)
+        }
+        OutgoingBody::Length(_) | OutgoingBody::Chunked => {
+            (ReqWrite::Streaming(encoder), BodyPlan::Stream)
+        }
     }
 }
 
@@ -616,9 +801,70 @@ impl ClientConn {
     /// assert_eq!(out, b"POST /f HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\n\r\nxyz");
     /// ```
     pub fn send_request(&mut self, request: &Request, out: &mut Vec<u8>) -> Result<(), HttpError> {
-        if let Some(e) = request.error() {
-            return Err(e);
-        }
+        self.start_request(request, out).map(|_| ())
+    }
+
+    /// Writes a request head described by borrowed data into any
+    /// [`Output`], starts waiting for its response, and says how to send the
+    /// body. Nothing is allocated. Everything else is
+    /// [`send_request`](Self::send_request)'s: the checks, the errors and
+    /// their order, the framing and `connection` lines, pipelining, and the
+    /// state changes; the bytes are the ones `send_request` writes for the
+    /// equivalent [`Request`]: `Request::new(method, target)`, each field
+    /// with `header`, then `expect_continue` and `upgrade` when set.
+    ///
+    /// After [`BodyPlan::Raw`] write the [`OutgoingBody::Full`] bytes
+    /// yourself, right after the head; the connection cannot check their
+    /// count (see [`OutgoingBody::Full`]: a wrong count breaks every later
+    /// message on the connection), so use [`OutgoingBody::Length`] unless
+    /// you are certain of it. After [`BodyPlan::Stream`] use
+    /// [`send_body_into`](Self::send_body_into) and
+    /// [`end_body_into`](Self::end_body_into) (or the `Vec` versions).
+    ///
+    /// # Errors
+    ///
+    /// As [`send_request`](Self::send_request), with the errors the
+    /// [`Request`] builder would record: [`HttpError::InvalidMethod`] and
+    /// the target errors of [`Request::new`], the field errors of
+    /// [`Request::header`] (the first failing field, in order), and those of
+    /// [`Request::upgrade`]. Nothing is written on error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use http_net::{BodyPlan, ClientConn, ClientEvent, OutgoingBody, RequestHeadRef};
+    ///
+    /// let mut conn = ClientConn::new();
+    /// let body: &[u8] = b"{\"id\":7}";
+    /// let fields: &[(&str, &[u8])] = &[("host", b"api.example"), ("content-type", b"application/json")];
+    /// let head = RequestHeadRef::new("POST", "/items", fields, OutgoingBody::Full(body.len() as u64));
+    /// let mut out = Vec::with_capacity(256);
+    /// let plan = conn.write_head(&head, &mut out)?;
+    /// assert_eq!(plan, BodyPlan::Raw);
+    /// assert_eq!(
+    ///     out,
+    ///     b"POST /items HTTP/1.1\r\nhost: api.example\r\ncontent-type: application/json\r\ncontent-length: 8\r\n\r\n"
+    /// );
+    /// out.extend_from_slice(body); // or one vectored write of both
+    ///
+    /// let _ = conn.feed(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+    /// assert!(matches!(conn.poll()?, ClientEvent::Response(r) if r.status() == 201));
+    /// # Ok::<(), http_net::HttpError>(())
+    /// ```
+    pub fn write_head<O: Output + ?Sized>(
+        &mut self,
+        head: &RequestHeadRef<'_>,
+        out: &mut O,
+    ) -> Result<BodyPlan, HttpError> {
+        self.start_request(head, out)
+    }
+
+    fn start_request<S: RequestSource + ?Sized, O: Output + ?Sized>(
+        &mut self,
+        request: &S,
+        out: &mut O,
+    ) -> Result<BodyPlan, HttpError> {
+        let has_host = request.check()?;
         if self.settled() {
             self.state = State::Idle;
         }
@@ -629,15 +875,17 @@ impl ClientConn {
                     "the connection is closed or upgraded",
                 ));
             }
-            _ => return self.send_pipelined(request, out),
+            _ => return self.send_pipelined(request, has_host, out),
         }
         if !self.buf.unread().is_empty() {
             return Err(HttpError::UnexpectedData);
         }
-        if !request.has_host {
+        if !has_host {
             return Err(HttpError::MissingHost);
         }
-        if request.expect_continue && matches!(request.body, OutBody::Full(_)) {
+        let body = request.body();
+        if request.expect_continue() && matches!(body, OutgoingBody::Empty | OutgoingBody::Full(_))
+        {
             // The point of the expectation is to hold the body back until
             // the server agrees; a full body would be written at once.
             return Err(HttpError::InvalidState(
@@ -645,26 +893,22 @@ impl ClientConn {
                  sent after ClientEvent::Continue",
             ));
         }
-        let method = request.method_kind;
-        self.req = write_request(request, out)?;
+        let method = request.method_kind();
+        let (req, plan) = write_request(request, out);
+        self.req = req;
         self.asked = Asked {
             head: method == Method::Head,
             connect: method == Method::Connect,
         };
-        self.upgrade_asked = request.upgrade;
-        if request.upgrade {
+        self.upgrade_asked = request.upgrade();
+        if request.upgrade() {
             self.upgrade_offer.clear();
-            for offer in request.upgrade_offers() {
-                if !self.upgrade_offer.is_empty() {
-                    self.upgrade_offer.push(b',');
-                }
-                self.upgrade_offer.extend_from_slice(offer);
-            }
+            request.upgrade_offers(&mut self.upgrade_offer);
         }
-        self.keep_alive = !request.close;
+        self.keep_alive = !request.close();
         self.idempotent = method.is_idempotent();
-        self.req_chunked = matches!(request.body, OutBody::Chunked);
-        self.waiting_continue = request.expect_continue;
+        self.req_chunked = matches!(body, OutgoingBody::Chunked);
+        self.waiting_continue = request.expect_continue();
         self.body_refused = false;
         self.buf.wipe_consumed();
         self.buf.unpin();
@@ -674,11 +918,16 @@ impl ClientConn {
         self.interim_bytes = 0;
         self.interim_count = 0;
         self.state = State::Head;
-        Ok(())
+        Ok(plan)
     }
 
     /// Sends `request` behind the ones already outstanding (pipelining).
-    fn send_pipelined(&mut self, request: &Request, out: &mut Vec<u8>) -> Result<(), HttpError> {
+    fn send_pipelined<S: RequestSource + ?Sized, O: Output + ?Sized>(
+        &mut self,
+        request: &S,
+        has_host: bool,
+        out: &mut O,
+    ) -> Result<BodyPlan, HttpError> {
         if !self.can_send() {
             return Err(HttpError::InvalidState(
                 if self.limits.pipeline_depth() <= 1 {
@@ -689,21 +938,21 @@ impl ClientConn {
                 },
             ));
         }
-        if !request.has_host {
+        if !has_host {
             return Err(HttpError::MissingHost);
         }
-        let method = request.method_kind;
+        let method = request.method_kind();
         if !method.is_idempotent()
-            || request.upgrade
-            || request.expect_continue
-            || !matches!(request.body, OutBody::Full(_))
+            || request.upgrade()
+            || request.expect_continue()
+            || !matches!(request.body(), OutgoingBody::Empty | OutgoingBody::Full(_))
         {
             return Err(HttpError::InvalidState(
                 "only idempotent requests with a full body and no upgrade or expectation \
                  can be pipelined",
             ));
         }
-        let req = write_request(request, out)?;
+        let (req, plan) = write_request(request, out);
         debug_assert_eq!(req, ReqWrite::Sent);
         let slot = (self.queue_start + self.queued) % self.queue.len();
         self.queue[slot] = Queued {
@@ -711,10 +960,10 @@ impl ClientConn {
                 head: method == Method::Head,
                 connect: false,
             },
-            close: request.close,
+            close: request.close(),
         };
         self.queued += 1;
-        Ok(())
+        Ok(plan)
     }
 
     /// Starts on the response to the oldest queued request.
@@ -920,6 +1169,34 @@ impl ClientConn {
     /// assert!(out.ends_with(b"4\r\npart\r\n0\r\n\r\n"));
     /// ```
     pub fn send_body(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), HttpError> {
+        self.send_body_into(data, out)
+    }
+
+    /// [`send_body`](Self::send_body) into any [`Output`].
+    ///
+    /// # Errors
+    ///
+    /// As [`send_body`](Self::send_body).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use http_net::{BodyPlan, ClientConn, OutgoingBody, RequestHeadRef};
+    ///
+    /// let mut conn = ClientConn::new();
+    /// let mut out = Vec::new();
+    /// let head = RequestHeadRef::new("PUT", "/f", &[("host", b"a")], OutgoingBody::Length(4));
+    /// assert_eq!(conn.write_head(&head, &mut out)?, BodyPlan::Stream);
+    /// conn.send_body_into(b"data", &mut out)?;
+    /// conn.end_body_into(&mut out)?;
+    /// assert!(out.ends_with(b"content-length: 4\r\n\r\ndata"));
+    /// # Ok::<(), http_net::HttpError>(())
+    /// ```
+    pub fn send_body_into<O: Output + ?Sized>(
+        &mut self,
+        data: &[u8],
+        out: &mut O,
+    ) -> Result<(), HttpError> {
         if self.body_refused {
             return Err(REFUSED);
         }
@@ -955,7 +1232,31 @@ impl ClientConn {
     /// assert!(out.ends_with(b"\r\n\r\nok"));
     /// ```
     pub fn end_body(&mut self, out: &mut Vec<u8>) -> Result<(), HttpError> {
-        self.end_body_with_trailers(&[], out)
+        self.finish_body(&[], out)
+    }
+
+    /// [`end_body`](Self::end_body) into any [`Output`].
+    ///
+    /// # Errors
+    ///
+    /// As [`end_body`](Self::end_body).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use http_net::{ClientConn, OutgoingBody, RequestHeadRef};
+    ///
+    /// let mut conn = ClientConn::new();
+    /// let mut out = Vec::new();
+    /// let head = RequestHeadRef::new("POST", "/up", &[("host", b"a")], OutgoingBody::Chunked);
+    /// conn.write_head(&head, &mut out)?;
+    /// conn.send_body_into(b"part", &mut out)?;
+    /// conn.end_body_into(&mut out)?;
+    /// assert!(out.ends_with(b"4\r\npart\r\n0\r\n\r\n"));
+    /// # Ok::<(), http_net::HttpError>(())
+    /// ```
+    pub fn end_body_into<O: Output + ?Sized>(&mut self, out: &mut O) -> Result<(), HttpError> {
+        self.finish_body(&[], out)
     }
 
     /// Ends a streamed chunked request body with a trailer section (see
@@ -985,6 +1286,14 @@ impl ClientConn {
         &mut self,
         trailers: &[(&str, &[u8])],
         out: &mut Vec<u8>,
+    ) -> Result<(), HttpError> {
+        self.finish_body(trailers, out)
+    }
+
+    fn finish_body<O: Output + ?Sized>(
+        &mut self,
+        trailers: &[(&str, &[u8])],
+        out: &mut O,
     ) -> Result<(), HttpError> {
         if self.body_refused {
             return Err(REFUSED);

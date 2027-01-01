@@ -149,7 +149,7 @@ pub use raw::{
 };
 pub use server::{Progress, ServerConn, ServerEvent};
 pub use status::{StatusClass, reason_phrase, status_allows_body, status_class};
-pub use write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef};
+pub use write::{BodyPlan, OutgoingBody, Output, RequestHeadRef, ResponseHeadRef};
 
 /// The crate version, as published (`CARGO_PKG_VERSION`).
 ///

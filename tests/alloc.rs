@@ -14,8 +14,8 @@ use std::{
 
 use http_net::{
     BodyPlan, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent, FieldSpan, HttpDate, HttpError,
-    Limits, Method, OutgoingBody, Parsed, Request, Response, ResponseHeadRef, ServerConn,
-    ServerEvent, parse_request_head, parse_response_head,
+    Limits, Method, OutgoingBody, Parsed, Request, RequestHeadRef, Response, ResponseHeadRef,
+    ServerConn, ServerEvent, parse_request_head, parse_response_head,
 };
 
 struct Counting;
@@ -562,6 +562,107 @@ fn test_write_head_into_reused_vec_allocates_nothing() {
         }
     });
     assert_eq!(m.allocations, 0, "write_head allocated {m:?}");
+}
+
+/// The client writer: a request head of 32 borrowed fields, checked and
+/// written into a reused `Vec`, then its response read, allocates nothing,
+/// request after request.
+#[test]
+fn test_client_write_head_with_32_fields_allocates_nothing() {
+    const NAMES: [&str; 31] = [
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "content-type",
+        "user-agent",
+        "x-a",
+        "x-b",
+        "x-c",
+        "x-d",
+        "x-e",
+        "x-f",
+        "x-g",
+        "x-h",
+        "x-i",
+        "x-j",
+        "x-k",
+        "x-l",
+        "x-m",
+        "x-n",
+        "x-o",
+        "x-p",
+        "x-q",
+        "x-r",
+        "x-s",
+        "x-t",
+        "x-u",
+        "x-v",
+        "x-w",
+        "x-x",
+        "authorization",
+    ];
+    let mut fields: [(&str, &[u8]); 32] = [("", b"value-0123456789"); 32];
+    fields[0] = ("host", b"api.example.com");
+    for (slot, name) in fields[1..].iter_mut().zip(NAMES) {
+        slot.0 = name;
+    }
+    let body = b"{\"id\":7}";
+    let head = RequestHeadRef::new(
+        "POST",
+        "/api/items?page=2",
+        &fields,
+        OutgoingBody::Full(body.len() as u64),
+    );
+    let mut conn = ClientConn::new();
+    let mut out = Vec::with_capacity(4096);
+    let mut run = |conn: &mut ClientConn| {
+        out.clear();
+        let plan = conn.write_head(&head, &mut out);
+        assert!(plan == Ok(BodyPlan::Raw), "write_head failed");
+        out.extend_from_slice(body);
+        let _ = conn.feed(RESPONSE_JSON);
+        loop {
+            match conn.poll() {
+                Ok(ClientEvent::Response(_) | ClientEvent::Body(_)) => {}
+                Ok(ClientEvent::ResponseEnd) => return,
+                Ok(other) => panic!("unexpected client event {other:?}"),
+                Err(e) => panic!("client refused a valid response: {e:?}"),
+            }
+        }
+    };
+    for _ in 0..64 {
+        run(&mut conn);
+    }
+    let ((), m) = measure(|| {
+        for _ in 0..10_000 {
+            run(&mut conn);
+        }
+    });
+    assert_eq!(m.allocations, 0, "client write_head allocated {m:?}");
+
+    // The streamed body calls, into the same reused `Vec`.
+    let streamed = RequestHeadRef::new("PUT", "/f", &fields, OutgoingBody::Chunked);
+    let mut stream = |conn: &mut ClientConn| {
+        out.clear();
+        assert!(conn.write_head(&streamed, &mut out) == Ok(BodyPlan::Stream));
+        assert!(conn.send_body_into(body, &mut out).is_ok());
+        assert!(conn.end_body_into(&mut out).is_ok());
+        let _ = conn.feed(RESPONSE_JSON);
+        while !matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)) {}
+    };
+    for _ in 0..64 {
+        stream(&mut conn);
+    }
+    let ((), m) = measure(|| {
+        for _ in 0..10_000 {
+            stream(&mut conn);
+        }
+    });
+    assert_eq!(
+        m.allocations, 0,
+        "streamed client write_head allocated {m:?}"
+    );
 }
 
 /// A-224: writing only the head of a prebuilt full-body response, for a

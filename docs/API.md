@@ -91,6 +91,7 @@
   - [`ChunkedDecoder`](#chunkeddecoder)
   - [`Output` and the borrowed writer](#output-and-the-borrowed-writer)
   - [`ServerConn::write_head` and `respond_into`](#serverconnwrite_head-and-respond_into)
+  - [`ClientConn::write_head`](#clientconnwrite_head)
   - [`ServerConn::respond_head_only`](#serverconnrespond_head_only)
 - [Blocking adapter](#blocking-adapter)
   - [`blocking::Server`](#blockingserver)
@@ -2218,6 +2219,8 @@ time by default, up to `Limits::pipeline_depth` with
 | `feed_eof` | `fn feed_eof(&mut self)` | ends an until-close body; mid-message it is `UnexpectedEof` | exists |
 | `send_request` | `fn send_request(&mut self, request: &Request, out: &mut Vec<u8>) -> Result<(), HttpError>` | see below | exists |
 | `send_body`, `end_body` | as on `ServerConn` | streamed request bodies | exists |
+| `write_head` | `fn write_head<O: Output + ?Sized>(&mut self, head: &RequestHeadRef<'_>, out: &mut O) -> Result<BodyPlan, HttpError>` | allocation-free head writer from borrowed parts; see [`ClientConn::write_head`](#clientconnwrite_head) | 0.10 |
+| `send_body_into`, `end_body_into` | as `send_body` and `end_body`, into any `Output` | | 0.10 |
 | `poll` | `fn poll(&mut self) -> Result<ClientEvent<'_>, HttpError>` | parse errors close the connection | exists |
 | `response` | `fn response(&self) -> Option<ResponseHead<'_>>` | current final response head | exists |
 | `is_upgraded`, `remaining_input` | as on `ServerConn` | after `Upgraded`: the new protocol's first bytes | exists |
@@ -2636,6 +2639,14 @@ with a literal or with `ResponseHeadRef::new` (no close, no upgrade).
 | `Length(n)` | `content-length: n`; stream exactly `n` bytes | `Stream` |
 | `Chunked` | `transfer-encoding: chunked` (close-delimited to HTTP/1.0) | `Stream` |
 
+With `Full(n)` the connection never sees the body, so it cannot check the
+count. Write fewer than `n` bytes and the peer waits for the rest, then
+takes the start of the next message as the end of this body; write more and
+the peer reads the extra bytes as the start of the next message. Either way
+every later message on the connection is read wrongly. When you are not
+certain of the count, use `Length(n)`: `send_body` refuses bytes past `n`
+and `end_body` refuses a short body.
+
 `BodyPlan` says what follows the head:
 
 | `BodyPlan` | Meaning |
@@ -2686,6 +2697,67 @@ assert_eq!(
     out,
     b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-request-id: 7f3a\r\n\r\nok"
 );
+# Ok::<(), http_net::HttpError>(())
+```
+
+### `ClientConn::write_head`
+
+```rust,ignore
+pub struct RequestHeadRef<'a> {
+    pub method: &'a str,
+    pub target: &'a str,
+    pub fields: &'a [(&'a str, &'a [u8])],
+    pub body: OutgoingBody,
+    pub close: bool,
+    pub expect_continue: bool,
+    pub upgrade: Option<&'a str>,
+}
+impl<'a> RequestHeadRef<'a> {
+    pub const fn new(method: &'a str, target: &'a str, fields: &'a [(&'a str, &'a [u8])],
+        body: OutgoingBody) -> Self; // no close, no expectation, no upgrade
+}
+impl ClientConn {
+    pub fn write_head<O: Output + ?Sized>(&mut self, head: &RequestHeadRef<'_>, out: &mut O)
+        -> Result<BodyPlan, HttpError>;
+    pub fn send_body_into<O: Output + ?Sized>(&mut self, data: &[u8], out: &mut O) -> Result<(), HttpError>;
+    pub fn end_body_into<O: Output + ?Sized>(&mut self, out: &mut O) -> Result<(), HttpError>;
+}
+```
+
+The client mirror of `ServerConn::write_head`. A `RequestHeadRef` stands
+for `Request::new(method, target)`, then `header` for each field in order,
+then `expect_continue` and `upgrade` when set, then the body and `close`.
+`write_head` checks it by the builder's rules, in the builder's order, and
+goes through the code `send_request` uses: the same errors, the same state
+and pipelining rules, the same bytes (with `Full(n)` the `n` body bytes are
+yours to write after the head). On an error nothing is written. With a
+reused `Vec` it allocates nothing, with 32 fields or more.
+
+| `OutgoingBody` | Request framing | Plan |
+|---|---|---|
+| `Empty`, `Full(0)` | `content-length: 0` for `POST`, `PUT`, `PATCH`; nothing otherwise | `None` |
+| `Full(n)` | `content-length: n`; write the `n` bytes yourself | `Raw` |
+| `Length(n)` | `content-length: n`; stream with `send_body_into` / `end_body_into` | `Stream` |
+| `Chunked` | `transfer-encoding: chunked` | `Stream` |
+
+`expect_continue` needs `Length` or `Chunked` (as with the builder, a full
+body is `InvalidState`); a pipelined request must be idempotent, with an
+`Empty` or `Full` body and no expectation or upgrade. `Debug` redacts the
+query of the target and credential values. **Ships:** 0.10.1.
+
+```rust
+use http_net::{BodyPlan, ClientConn, ClientEvent, OutgoingBody, RequestHeadRef};
+
+let mut conn = ClientConn::new();
+let token = b"Bearer abc";
+let fields: [(&str, &[u8]); 2] = [("host", b"api.example"), ("authorization", token)];
+let mut out = Vec::new();
+let plan = conn.write_head(&RequestHeadRef::new("GET", "/items", &fields, OutgoingBody::Empty), &mut out)?;
+assert_eq!(plan, BodyPlan::None);
+assert_eq!(out, b"GET /items HTTP/1.1\r\nhost: api.example\r\nauthorization: Bearer abc\r\n\r\n");
+
+let _ = conn.feed(b"HTTP/1.1 204 No Content\r\n\r\n");
+assert!(matches!(conn.poll()?, ClientEvent::Response(r) if r.status() == 204));
 # Ok::<(), http_net::HttpError>(())
 ```
 
@@ -2985,7 +3057,8 @@ Implements `Display`, `std::error::Error` (with `source`), and `From` for
   both connections, the chunk-line grammar, the builders, and two
   differential oracles (0.3), plus the stateless parsers
   (`stateless_parse`) and the `ChunkedDecoder` (`chunked_decoder`) against
-  the connections (0.5).
+  the connections (0.5), and the borrowed request writer against
+  `send_request` (`request_writer`, 0.10.1).
 - The parse result does not depend on how the input is split (property
   tested, including after a valid head).
 - On every request head it accepts, `http-net` agrees with `httparse` on the
