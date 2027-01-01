@@ -189,7 +189,7 @@ Every row is implemented in 0.8.0. The claimed Y holds for all 46 rows, with two
 | Credential redaction in `Debug` | Y | `tests/redaction.rs:59` `test_request_head_headers_and_event_debug_redact_every_spelling` | `src/redact.rs:14-22` (authorization, proxy-authorization, cookie, set-cookie) |
 | Allocation-free response writer | Y | `tests/alloc.rs:523` `test_write_head_into_reused_vec_allocates_nothing`, `:570` | `src/write.rs:164`, `:244`, `:292` |
 | Standalone chunked decoder | Y | `tests/alloc.rs:608` `test_chunked_decoder_allocates_nothing`; `src/chunked.rs:279` | `src/chunked.rs:94`, `:167`, exported `src/lib.rs:123` |
-| Fuzzed | Y | 8 targets in `fuzz/fuzz_targets/` (server_conn, client_conn, chunk_line, reference_diff, httparse_diff, builders, stateless_parse, chunked_decoder); `ci.yml:72-115` runs a 60 s smoke per target on nightly | ROADMAP v0.7.0 records a local 24 CPU-hour campaign per target |
+| Fuzzed | Y | 9 targets in `fuzz/fuzz_targets/` (server_conn, client_conn, chunk_line, reference_diff, httparse_diff, builders, stateless_parse, chunked_decoder, request_writer); `ci.yml:72-115` runs a 60 s smoke per target on nightly | ROADMAP v0.7.0 records a local 24 CPU-hour campaign per target |
 
 ---
 

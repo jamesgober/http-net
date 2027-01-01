@@ -234,7 +234,7 @@ repeated. Fixes ship as 0.9.x patches; what stays open is in
 - [ ] Still open (not code, or not this repository): the third consumer (D-62); the support window and report channel (James).
 
 Exit criteria:
-- [ ] Two consecutive weeks without an API change, counted from the last API change (0.10.0, D-66, D-77).
+- [ ] Two consecutive weeks without an API change, counted from the last API change (0.10.1, D-66, D-79).
 - [x] Full documentation set present (`docs/ARCHITECTURE.md`, `docs/PERFORMANCE.md`, `docs/SECURITY.md`, `docs/PLATFORM-NOTES.md`, `docs/STABILITY-1.0.md`, plus `docs/PARITY.md`).
 - [ ] Full local gate and CI green on all platforms and MSRV (each 0.9.x release).
 
@@ -251,6 +251,15 @@ thing, every public item in `docs/API.md` (D-77).
 - [x] `From<HttpError> for std::io::Error`, so `?` works in an `io::Result` driver.
 - [x] The rest checked and kept, with the reasons (D-77); `docs/MIGRATION.md` shows each change.
 - [x] An independent review of 0.9.2: no defect in the core; the proxy helper made linear, `host` written from the authority, `proxy-authorization` dropped; the wipe covers buffer growth and the client; incoming trailers drop framing and routing names; wider `Debug` redaction; the blocking server documented for trusted networks; `parse-net` pinned (D-78, `docs/SECURITY.md` review record).
+
+## v0.10.1 - Beta: the borrowed request writer (2027-01-01)
+
+Additions only (D-79).
+
+- [x] `RequestHeadRef` and `ClientConn::write_head`, the mirror of `ServerConn::write_head`: a request head from borrowed parts into any `Output`, no allocation (0 with 32 fields, `tests/alloc.rs`); `send_body_into` and `end_body_into`.
+- [x] One code path with `send_request`, and proven to refuse exactly what the builder refuses: `tests/prop_request_writer.rs` and the `request_writer` fuzz target run both over the same inputs (bytes, errors, state, later events, the server reading it back).
+- [x] `OutgoingBody::Full` documents what a wrong byte count does, and recommends `Length` when unsure.
+- [x] `parse-net` as an ordinary `0.9.3` requirement; the parity tests run against 0.9.3 and the newest 0.9 on every change and weekly (`.github/workflows/parity.yml`).
 
 ## v1.0.0 - Stable
 - [ ] The full audit (API, docs, tests, benchmarks, security) recorded in `docs/STABILITY-1.0.md`.

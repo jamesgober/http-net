@@ -1,0 +1,44 @@
+name: Parser parity
+
+# parse-net decides what http-net accepts on the wire. The equality tests in
+# src/scan.rs and src/date.rs compare every function http-net takes from it
+# with a copy of the original; this runs them against the oldest release the
+# requirement allows and against the newest, on every change and weekly, so a
+# parse-net release that reads something differently is noticed.
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  parity:
+    name: Parser parity (parse-net ${{ matrix.parse-net }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        parse-net: ["0.9.3", newest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve parse-net
+        run: |
+          cargo generate-lockfile
+          if [ "${{ matrix.parse-net }}" != newest ]; then
+            cargo update -p parse-net --precise "${{ matrix.parse-net }}"
+          fi
+          cargo tree -p parse-net --depth 0
+      - name: Equality tests
+        run: cargo test --lib --all-features -- 'scan::' 'date::'
+      - name: Every test
+        run: cargo test --all-features

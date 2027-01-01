@@ -1,11 +1,17 @@
-//! The allocation-free response writer (Tier 3): where serialized bytes go
-//! ([`Output`]), a borrowed description of a response head
-//! ([`ResponseHeadRef`]), and the [`ServerConn`] methods that write into any
-//! `Output`.
+//! The allocation-free writers (Tier 3): where serialized bytes go
+//! ([`Output`]), borrowed descriptions of a response head
+//! ([`ResponseHeadRef`]) and a request head ([`RequestHeadRef`]), and the
+//! [`ServerConn`] methods that write into any `Output` (the [`ClientConn`]
+//! ones are with the client).
 //!
-//! [`ServerConn::respond`] and this writer share one code path, so a head
-//! written here is byte for byte the head `respond` would write for the same
-//! response, with the same validation and framing rules.
+//! [`ServerConn::respond`] and its writer share one code path, as do
+//! [`ClientConn::send_request`] and [`ClientConn::write_head`], so a head
+//! written from borrowed data is byte for byte the head the owned builder
+//! would give, with the same validation and framing rules.
+//!
+//! [`ClientConn`]: crate::ClientConn
+//! [`ClientConn::send_request`]: crate::ClientConn::send_request
+//! [`ClientConn::write_head`]: crate::ClientConn::write_head
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -14,9 +20,28 @@ use crate::{
     date::HttpDate,
     error::HttpError,
     message::Response,
-    redact::{FieldName, FieldValue},
+    redact::{FieldName, FieldValue, Target},
     server::ServerConn,
 };
+
+/// `(name, value)` fields, credential values redacted.
+struct RedactedFields<'a>(&'a [(&'a str, &'a [u8])]);
+
+impl fmt::Debug for RedactedFields<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|&(name, value)| {
+                (
+                    FieldName(name.as_bytes()),
+                    FieldValue {
+                        name: name.as_bytes(),
+                        value,
+                    },
+                )
+            }))
+            .finish()
+    }
+}
 
 /// Where serialized bytes go.
 ///
@@ -81,8 +106,8 @@ impl<O: Output + ?Sized> Output for &mut O {
     }
 }
 
-/// How the body of a response written with
-/// [`ServerConn::write_head`] is supplied.
+/// How the body of a message written with [`ServerConn::write_head`] or
+/// [`ClientConn::write_head`](crate::ClientConn::write_head) is supplied.
 ///
 /// # Examples
 ///
@@ -97,12 +122,21 @@ impl<O: Output + ?Sized> Output for &mut O {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OutgoingBody {
     /// No body: `content-length: 0` (or nothing, for a status that never
-    /// carries one).
+    /// carries one, or a request method that does not expect one).
     Empty,
     /// A body of exactly this many bytes that the caller writes itself,
     /// right after the head (for example with one vectored write of head and
-    /// body); sent with `content-length`. The response is complete once the
-    /// caller has written them.
+    /// body); sent with `content-length`. The message is complete once the
+    /// caller has written them. `Full(0)` is [`Empty`](Self::Empty).
+    ///
+    /// The connection never sees these bytes, so it cannot check the count.
+    /// Write fewer and the peer waits for the rest, then reads the start of
+    /// the next message as the end of this body; write more and the peer
+    /// reads the extra bytes as the start of the next message. Either way
+    /// every later message on the connection is read wrongly. When you are
+    /// not certain of the length, use [`Length`](Self::Length): its
+    /// `send_body` refuses bytes past the length and its `end_body` refuses
+    /// a body that is short.
     Full(u64),
     /// A streamed body of exactly this many bytes, sent with
     /// `content-length` through `send_body` and `end_body`.
@@ -186,25 +220,9 @@ pub struct ResponseHeadRef<'a> {
 /// of the crate.
 impl fmt::Debug for ResponseHeadRef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        struct Fields<'a>(&'a [(&'a str, &'a [u8])]);
-        impl fmt::Debug for Fields<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_list()
-                    .entries(self.0.iter().map(|&(name, value)| {
-                        (
-                            FieldName(name.as_bytes()),
-                            FieldValue {
-                                name: name.as_bytes(),
-                                value,
-                            },
-                        )
-                    }))
-                    .finish()
-            }
-        }
         f.debug_struct("ResponseHeadRef")
             .field("status", &self.status)
-            .field("fields", &Fields(self.fields))
+            .field("fields", &RedactedFields(self.fields))
             .field("body", &self.body)
             .field("close", &self.close)
             .field("upgrade", &self.upgrade)
@@ -230,6 +248,113 @@ impl<'a> ResponseHeadRef<'a> {
             fields,
             body,
             close: false,
+            upgrade: None,
+        }
+    }
+}
+
+/// A request head described with borrowed data, for
+/// [`ClientConn::write_head`](crate::ClientConn::write_head): nothing is
+/// copied into an owned builder and nothing is allocated.
+///
+/// Everything is checked when the head is written, with the rules of the
+/// [`Request`](crate::Request) builder: `method` must be a token and
+/// `target` a form the method allows ([`Request::new`](crate::Request::new));
+/// the fields are checked as [`Request::header`](crate::Request::header)
+/// checks them (token names, no framing or connection fields, no control
+/// bytes or surrounding whitespace in values, and exactly one valid
+/// `host`). `expect_continue` and `upgrade` add the lines
+/// [`Request::expect_continue`](crate::Request::expect_continue) and
+/// [`Request::upgrade`](crate::Request::upgrade) add, after the fields, in
+/// that order.
+///
+/// The struct is built with a literal, so its fields are public and it is
+/// not `#[non_exhaustive]`; use [`RequestHeadRef::new`] to start from the
+/// defaults.
+///
+/// # Examples
+///
+/// ```
+/// use http_net::{OutgoingBody, RequestHeadRef};
+///
+/// let fields: &[(&str, &[u8])] = &[("host", b"api.example"), ("accept", b"*/*")];
+/// let head = RequestHeadRef {
+///     method: "GET",
+///     target: "/items",
+///     fields,
+///     body: OutgoingBody::Empty,
+///     close: false,
+///     expect_continue: false,
+///     upgrade: None,
+/// };
+/// assert_eq!(head, RequestHeadRef::new("GET", "/items", fields, OutgoingBody::Empty));
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RequestHeadRef<'a> {
+    /// The method, as sent (`GET`, `POST`, or any other token).
+    pub method: &'a str,
+    /// The request target: `/path?query`, an absolute URI, `host:port` for
+    /// `CONNECT`, or `*` for `OPTIONS`.
+    pub target: &'a str,
+    /// The fields, in order, as `(name, value)`; one of them is `host`.
+    pub fields: &'a [(&'a str, &'a [u8])],
+    /// How the body is supplied.
+    pub body: OutgoingBody,
+    /// Ask the server to close the connection after its response
+    /// (`connection: close`).
+    pub close: bool,
+    /// Send `expect: 100-continue` and hold the body back until the server
+    /// agrees; the body must be [`Length`](OutgoingBody::Length) or
+    /// [`Chunked`](OutgoingBody::Chunked).
+    pub expect_continue: bool,
+    /// Offer to switch to this protocol (`connection: upgrade` and
+    /// `upgrade: <protocol>`).
+    pub upgrade: Option<&'a str>,
+}
+
+/// The query of the target and credential values (`authorization`,
+/// `proxy-authorization`, `cookie`, and names that mark one) print as
+/// `<redacted N bytes>`, as in every other `Debug` of the crate.
+impl fmt::Debug for RequestHeadRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestHeadRef")
+            .field("method", &self.method)
+            .field("target", &Target(self.target))
+            .field("fields", &RedactedFields(self.fields))
+            .field("body", &self.body)
+            .field("close", &self.close)
+            .field("expect_continue", &self.expect_continue)
+            .field("upgrade", &self.upgrade)
+            .finish()
+    }
+}
+
+impl<'a> RequestHeadRef<'a> {
+    /// A head with `method`, `target`, `fields`, and `body`; no close, no
+    /// expectation, no upgrade.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use http_net::{OutgoingBody, RequestHeadRef};
+    ///
+    /// let head = RequestHeadRef::new("GET", "/", &[("host", b"a")], OutgoingBody::Empty);
+    /// assert!(!head.close && !head.expect_continue && head.upgrade.is_none());
+    /// ```
+    #[must_use]
+    pub const fn new(
+        method: &'a str,
+        target: &'a str,
+        fields: &'a [(&'a str, &'a [u8])],
+        body: OutgoingBody,
+    ) -> Self {
+        Self {
+            method,
+            target,
+            fields,
+            body,
+            close: false,
+            expect_continue: false,
             upgrade: None,
         }
     }

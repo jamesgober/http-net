@@ -5,6 +5,42 @@ user of the previous version can notice, why it was made, and what to do.
 Additions that change no existing behaviour are listed at the end of each
 section.
 
+## 0.10.0 to 0.10.1
+
+Nothing to change in your code. One dependency change and additions.
+
+### `parse-net` is an ordinary requirement
+
+**What changed.** The dependency is `parse-net = "0.9.3"`, where 0.10.0
+had `parse-net = "=0.7.0"`. Cargo takes the newest 0.9 release, and a
+build shares one copy with the other crates on the 0.9 line.
+
+**Why.** The exact pin kept a build from resolving when another crate
+needed a later 0.9 release, and it held back fixes made in later 0.9
+releases. What it protected is now checked instead: the parity tests,
+which compare every `parse-net` function http-net uses with the code it
+replaced, run against 0.9.3 and against the newest 0.9 release on every
+change and once a week (`.github/workflows/parity.yml`). Within 0.9.x,
+`parse-net` keeps what these functions accept and refuse, and the error
+they give, as it is; the one exception is a fix that refuses something
+dangerous, and its changelog names any such fix.
+
+**What to do.** Nothing. If your lock file still holds `parse-net` 0.7,
+it is dropped on the next `cargo update`. To hold a version yourself, pin
+it in your own `Cargo.toml` or lock file.
+
+### Added
+
+- `RequestHeadRef` and `ClientConn::write_head`: a request head from
+  borrowed parts, written into any `Output` with nothing allocated. It
+  checks and writes exactly what `Request` and `send_request` would, and
+  returns a `BodyPlan` like `ServerConn::write_head`.
+- `ClientConn::send_body_into` and `ClientConn::end_body_into`, the
+  streamed body calls for any `Output`.
+- The docs of `OutgoingBody::Full` say what a wrong byte count does (every
+  later message on the connection is read wrongly, and the connection
+  cannot notice) and recommend `Length` when the count is not certain.
+
 ## 0.9.2 to 0.10.0
 
 The simplicity audit before 1.0 (`dev/PLAN.md` D-77) and the fixes from

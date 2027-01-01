@@ -1,8 +1,8 @@
 # http-net - Stability (1.0)
 
 > What http-net 1.0.0 commits to, what a 1.x release may change, what only a
-> 2.0 may change, and the audit that 1.0.0 is released on. **Draft (0.10.0):**
-> the API is frozen as the 1.0 candidate (simplified in 0.10.0, D-77); the audit record at the end is
+> 2.0 may change, and the audit that 1.0.0 is released on. **Draft (0.10.1):**
+> the API is frozen as the 1.0 candidate (simplified in 0.10.0, D-77; the borrowed request writer added in 0.10.1, D-79); the audit record at the end is
 > filled in as each part is done, and 1.0.0 ships only when every part is
 > recorded and James approves the release.
 
@@ -112,8 +112,8 @@ latest release only.
 
 Each part records what was checked, how, and the result. 1.0.0 ships when
 every part says **done**, the 0.9 exit criteria hold (two consecutive weeks
-without an API change, counted from the last API change, 0.10.0, D-66 and
-D-77; the full documentation set; local
+without an API change, counted from the last API change, 0.10.1, D-66 and
+D-79; the full documentation set; local
 gate and CI green on every platform and the MSRV), and James approves.
 
 ### API
@@ -134,7 +134,8 @@ gate and CI green on every platform and the MSRV), and James approves.
   every other constructor), the blocking time setters take a `Duration`
   or `None`, and `?` turns an `HttpError` into an `io::Error`. The rest
   was checked and kept, with the reasons in D-77.
-- **Status:** done; the two-week clock restarts at the 0.10.0 release.
+- **Status:** done; the two-week clock restarted at the 0.10.0 release,
+  and again at 0.10.1, which added the borrowed request writer (D-79).
 
 ### Documentation
 
@@ -240,10 +241,9 @@ Everything else in the audit above is done.
   one, or ship 1.0 on two.
 - Whether LexerSketch Studio's publish step must use the API end to end
   before 1.0, as the specification asks.
-- The 1.0 go or no-go itself, no earlier than 2026-11-26: two weeks
-  after 0.10.0, the last API change (D-66, D-77). The clock restarted
-  because the simplicity audit changed the API; waiving it is James's
-  call.
+- The 1.0 go or no-go itself, no earlier than 2027-01-15: two weeks
+  after 0.10.1, the last API change (D-66, D-79). The clock restarted
+  because 0.10.1 added to the API; waiving it is James's call.
 
 **Engineering, before the 1.0 tag:** none left. The quiet-machine H1
 run, H6, and the picohttpparser and llhttp harnesses ran on 2026-11-04

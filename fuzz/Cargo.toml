@@ -74,3 +74,10 @@ path  = "fuzz_targets/chunked_decoder.rs"
 test  = false
 doc   = false
 bench = false
+
+[[bin]]
+name  = "request_writer"
+path  = "fuzz_targets/request_writer.rs"
+test  = false
+doc   = false
+bench = false

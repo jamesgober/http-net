@@ -13,6 +13,42 @@
 
 ---
 
+## [0.10.1] - 2027-01-01
+
+### Added
+
+- `RequestHeadRef` and `ClientConn::write_head`: a request head described
+  with borrowed parts (method, target, fields, body, close, expectation,
+  upgrade offer), written into any `Output` with nothing allocated. It
+  refuses exactly what `Request` and `send_request` refuse, with the same
+  error, and writes the same bytes for everything they accept; it returns
+  a `BodyPlan` like `ServerConn::write_head`.
+- `ClientConn::send_body_into` and `ClientConn::end_body_into`, the
+  streamed body calls for any `Output`.
+- A fuzz target, `request_writer`, that runs `write_head` and
+  `send_request` over the same inputs and checks they agree, and a
+  property test that does the same.
+
+### Changed
+
+- `parse-net` moves from `=0.7.0` to an ordinary `0.9.3` requirement, the
+  line the other crates that use it are on, so a build shares one copy and
+  takes later 0.9 fixes. What http-net accepts is unchanged: the parity
+  tests compare every function it takes from `parse-net` with the code it
+  replaced, and now run against 0.9.3 and the newest 0.9 release on every
+  change and once a week.
+- The docs of `OutgoingBody::Full` say what a wrong byte count does: the
+  connection cannot notice, and every later message on it is read wrongly.
+  Use `Length` when the count is not certain.
+
+### Fixed
+
+- `tests/wipe_growth.rs` checks only memory freed on its own thread. It
+  counted blocks another test's thread reused and freed, and failed now
+  and then when the tests ran in parallel; the library was not at fault.
+
+---
+
 ## [0.10.0] - 2026-11-12
 
 The simplicity audit before 1.0 (`dev/PLAN.md` D-77), and the fixes from
@@ -736,7 +772,9 @@ Initial scaffold and repository bootstrap. No domain logic yet; this release est
 - `.github/workflows/ci.yml` CI matrix; `deny.toml`, `clippy.toml`, `rustfmt.toml`.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md` (committed engineering standards + plan).
 
-[Unreleased]: https://github.com/jamesgober/http-net/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/jamesgober/http-net/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/jamesgober/http-net/compare/v0.10.0...v0.10.1
+[0.10.0]: https://github.com/jamesgober/http-net/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/jamesgober/http-net/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/jamesgober/http-net/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/jamesgober/http-net/compare/v0.8.0...v0.9.0
